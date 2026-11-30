@@ -1,0 +1,3 @@
+ZippyFlight contains compiled-ascent work derived from the RamSTARS project.
+It uses RocketPy as an optional model-construction and validation dependency.
+RocketPy is distributed under the MIT license.
