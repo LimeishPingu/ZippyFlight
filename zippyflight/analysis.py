@@ -155,19 +155,31 @@ class FlightData:
 
     @property
     def apogee_time(self):
-        return float(self.times[int(np.nanargmax(self.states[:, 2]))])
+        z = self.states[:, 2]
+        if not np.any(np.isfinite(z)):
+            return float("nan")
+        return float(self.times[int(np.nanargmax(z))])
 
     @property
     def apogee_state(self):
-        return self.states[int(np.nanargmax(self.states[:, 2]))]
+        z = self.states[:, 2]
+        if not np.any(np.isfinite(z)):
+            return np.full(self.states.shape[1], np.nan)
+        return self.states[int(np.nanargmax(z))]
 
     @property
     def max_speed(self):
-        return float(np.nanmax(np.linalg.norm(self.states[:, 3:6], axis=1)))
+        values = np.linalg.norm(self.states[:, 3:6], axis=1)
+        if not np.any(np.isfinite(values)):
+            return float("nan")
+        return float(np.nanmax(values))
 
     @property
     def max_mach_number(self):
-        return float(np.nanmax(self.mach_number(self.times)))
+        values = self.mach_number(self.times)
+        if not np.any(np.isfinite(values)):
+            return float("nan")
+        return float(np.nanmax(values))
 
     @property
     def out_of_rail_time(self):
