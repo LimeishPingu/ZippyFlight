@@ -1,10 +1,9 @@
 # ZippyFlight
+I am impatient and want my sims zippy. Ergo....
 
-ZippyFlight is the standalone compiled ascent 6DOF kernel extracted from
-RamSTARS, with a small RocketPy-compatible facade.
+ZippyFlight is the standalone compiled ascent 6DOF kernel designed for high-performance, high speed batch runs of ascent & descent, with a small RocketPy-compatible facade.
 
-It is intended as a fast ascent/staging engine, not as a complete replacement
-for RocketPy.
+It is intended as a fast flight engine, not as a complete replacement for RocketPy.
 
 ## Install
 
@@ -12,8 +11,7 @@ for RocketPy.
 python -m pip install -e .
 ```
 
-Numba is optional:
-
+Numba is optional, but required for any speed improvements!
 ```bash
 python -m pip install -e '.[numba]'
 ```
