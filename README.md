@@ -1,7 +1,6 @@
 # ZippyFlight
 
-ZippyFlight is the standalone compiled ascent 6DOF kernel extracted from
-RamSTARS, with a small RocketPy-compatible facade.
+ZippyFlight is the standalone compiled ascent 6DOF kernel designed for high-performance, high speed batch runs of ascent & descent, with a small RocketPy-compatible facade.
 
 It is intended as a fast ascent/staging engine, not as a complete replacement
 for RocketPy.
@@ -12,7 +11,7 @@ for RocketPy.
 python -m pip install -e .
 ```
 
-Numba is optional:
+Numba is optional, but required for *any* speed improvements!
 
 ```bash
 python -m pip install -e '.[numba]'
@@ -39,7 +38,7 @@ print(flight.z(10.0))
 print(flight.events)
 ```
 
-Pass parachutes to fly recovery and expose landing metrics:
+Pass parachutes to use recovery and expose landing metrics:
 
 ```python
 flight = CompiledFlight(
@@ -209,13 +208,6 @@ Implemented:
 - compressed flight datasets (zfp / piecewise Chebyshev)
 - Monte Carlo runner, traces, landing fields
 - RocketPy-style analysis facade
-
-Not yet a full RocketPy replacement:
-
-- full RocketPy stochastic/sensitivity API
-- complete parachute opening-shock model
-- controller/sensor parity
-- every RocketPy post-processing property and plotting API
 
 ## License
 
