@@ -16,7 +16,26 @@ from pathlib import Path
 import pickle
 import tempfile
 
-CACHE_VERSION = "ramstars-6dof-model-v4"
+CACHE_VERSION = "ramstars-6dof-model-v14"
+
+
+def _normalize_config(value):
+    """Replace volatile temporary paths with stable content digests.
+
+    ``load_openrocket_config`` extracts embedded motors into a PID-specific
+    temp directory, so the raw config contains paths like
+    ``/tmp/ork_extracted_motors/pid-1234/...``.  Those change every run and
+    would make the cache key never match.  Replace each temp path with the
+    SHA-256 digest of the file it points to (the file contents are stable
+    across runs), so the key is deterministic.
+    """
+    if isinstance(value, dict):
+        return {k: _normalize_config(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_config(v) for v in value]
+    if isinstance(value, str) and "/tmp/" in value:
+        return "motor:" + _file_digest(value)
+    return value
 
 
 def _file_digest(path):
@@ -34,8 +53,11 @@ def _file_digest(path):
 
 
 def model_key(config, *, elevation_m, method, time_end_s, include_motor,
-              local_skin_friction, drag_scale, drag_alpha_deg, k_roughness):
+              local_skin_friction, drag_scale, drag_alpha_deg, k_roughness,
+              roll_model=None, roll_3d_factor=None,
+              nozzle_exit_diameter_m=None):
     """Build a deterministic key for one stage model."""
+    config = _normalize_config(config)
     payload = {
         "version": CACHE_VERSION,
         "config": config,
@@ -48,6 +70,16 @@ def model_key(config, *, elevation_m, method, time_end_s, include_motor,
         "drag_alpha_deg": float(drag_alpha_deg),
         "k_roughness": (
             None if k_roughness is None else float(k_roughness)
+        ),
+        "roll_model": (
+            None if roll_model is None else str(roll_model)
+        ),
+        "roll_3d_factor": (
+            None if roll_3d_factor is None else float(roll_3d_factor)
+        ),
+        "nozzle_exit_diameter_m": (
+            None if nozzle_exit_diameter_m is None
+            else float(nozzle_exit_diameter_m)
         ),
     }
     encoded = json.dumps(

@@ -66,6 +66,7 @@ class AscentModel:
     cd_power_on_7d: np.ndarray | None = None
     cd_power_off_7d: np.ndarray | None = None
     fin_loads: object | None = None
+    generalized: np.ndarray | None = None
 
     @classmethod
     def from_rocketpy(
@@ -95,11 +96,21 @@ class AscentModel:
         ixx = np.zeros_like(t_grid)
         iyy = np.zeros_like(t_grid)
         izz = np.zeros_like(t_grid)
+        inertia_full = np.zeros((t_grid.size, 3, 3), dtype=float)
+        inertia_dot_full = np.zeros((t_grid.size, 3, 3), dtype=float)
         for idx, t in enumerate(t_grid):
             inertia = np.asarray(rocket.get_inertia_tensor_at_time(t), dtype=float)
+            inertia_full[idx] = inertia
             ixx[idx] = inertia[0, 0]
             iyy[idx] = inertia[1, 1]
             izz[idx] = inertia[2, 2]
+            try:
+                inertia_dot_full[idx] = np.asarray(
+                    rocket.get_inertia_tensor_derivative_at_time(t),
+                    dtype=float,
+                )
+            except Exception:
+                inertia_dot_full[idx] = 0.0
 
         thrust = np.array([
             float(motor.thrust(t)) if burn_start <= t <= burn_out else 0.0
@@ -258,6 +269,83 @@ class AscentModel:
         except Exception:
             static_margin = np.zeros_like(t_grid)
 
+        # Generalized 6DOF terms used by RocketPy's u_dot_generalized.
+        # Columns: r_CM, r_CM_dot, r_CM_ddot, mass_dot, mass_ddot,
+        # Ixx_dot, Iyy_dot, Izz_dot, Sxx, Syy, Szz, nozzle_to_cdm.
+        def _scalar_values(function, default=0.0, derivative=0):
+            values = np.empty_like(t_grid)
+            for idx, tt in enumerate(t_grid):
+                try:
+                    if derivative == 0:
+                        value = function.get_value_opt(tt)
+                    elif derivative == 1:
+                        value = function.differentiate_complex_step(tt)
+                    else:
+                        value = function.differentiate(tt, order=derivative)
+                    values[idx] = float(value)
+                except Exception:
+                    values[idx] = float(default)
+            return values
+
+        mass_flow = _scalar_values(
+            getattr(rocket, "total_mass_flow_rate", None), 0.0
+        ) if getattr(rocket, "total_mass_flow_rate", None) is not None else np.zeros_like(t_grid)
+        mass_flow_dot = _scalar_values(
+            getattr(rocket, "total_mass_flow_rate", None), 0.0, 1
+        ) if getattr(rocket, "total_mass_flow_rate", None) is not None else np.zeros_like(t_grid)
+        com_function = getattr(rocket, "com_to_cdm_function", None)
+        r_cm = _scalar_values(com_function, 0.0) if com_function is not None else np.zeros_like(t_grid)
+        r_cm_dot = _scalar_values(com_function, 0.0, 1) if com_function is not None else np.zeros_like(t_grid)
+        r_cm_ddot = _scalar_values(com_function, 0.0, 2) if com_function is not None else np.zeros_like(t_grid)
+        ixx_dot = np.zeros_like(t_grid)
+        iyy_dot = np.zeros_like(t_grid)
+        izz_dot = np.zeros_like(t_grid)
+        inertia_dot_full = np.zeros((t_grid.size, 3, 3), dtype=float)
+        try:
+            for idx, tt in enumerate(t_grid):
+                i_dot = np.asarray(
+                    rocket.get_inertia_tensor_derivative_at_time(tt),
+                    dtype=float,
+                )
+                inertia_dot_full[idx] = i_dot
+                ixx_dot[idx] = float(i_dot[0, 0])
+                iyy_dot[idx] = float(i_dot[1, 1])
+                izz_dot[idx] = float(i_dot[2, 2])
+        except Exception:
+            pass
+        try:
+            gyration = np.asarray(rocket.nozzle_gyration_tensor, dtype=float)
+            gxx = float(gyration[0, 0])
+            gyy = float(gyration[1, 1])
+            gzz = float(gyration[2, 2])
+        except Exception:
+            gyration = np.zeros((3, 3), dtype=float)
+            gxx = gyy = gzz = 0.0
+        try:
+            nozzle_to_cdm = float(rocket.nozzle_to_cdm)
+        except Exception:
+            nozzle_to_cdm = 0.0
+        try:
+            earth_rotation = np.asarray(
+                environment.earth_rotation_vector, dtype=float
+            )
+        except Exception:
+            earth_rotation = np.zeros(3)
+        generalized = np.column_stack((
+            r_cm, r_cm_dot, r_cm_ddot, mass_flow, mass_flow_dot,
+            ixx_dot, iyy_dot, izz_dot,
+            np.full_like(t_grid, gxx),
+            np.full_like(t_grid, gyy),
+            np.full_like(t_grid, gzz),
+            np.full_like(t_grid, nozzle_to_cdm),
+            np.full_like(t_grid, float(earth_rotation[0])),
+            np.full_like(t_grid, float(earth_rotation[1])),
+            np.full_like(t_grid, float(earth_rotation[2])),
+            inertia_full.reshape(t_grid.size, 9),
+            inertia_dot_full.reshape(t_grid.size, 9),
+            np.tile(gyration.reshape(9), (t_grid.size, 1)),
+        ))
+
         return cls(
             time_s=t_grid,
             mass_kg=mass,
@@ -311,4 +399,5 @@ class AscentModel:
             cd_power_on_7d=drag_surface.cd_power_on,
             cd_power_off_7d=drag_surface.cd_power_off,
             fin_loads=fin_loads,
+            generalized=generalized,
         )

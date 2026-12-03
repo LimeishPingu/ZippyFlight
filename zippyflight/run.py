@@ -28,51 +28,11 @@ def _quaternion_from_body_z(direction):
     return math.cos(half), axis[0] * s, axis[1] * s, axis[2] * s
 
 
-class _NativeAeroSurface:
-    """Adapter for a normal RocketPy rocket without the RamSTARS surface."""
-
-    def __init__(self, rocket):
-        self.mach_vec = np.linspace(0.02, 10.0, 160)
-        total_len = 0.0
-        for surface, position in rocket.aerodynamic_surfaces:
-            try:
-                total_len = max(
-                    total_len,
-                    float(position) + float(
-                        getattr(surface, "reference_length", 0.0)
-                    ),
-                )
-            except Exception:
-                continue
-        if total_len <= 0.0:
-            total_len = 2.0 * float(rocket.radius) * 10.0
-
-        cla = getattr(rocket, "total_lift_coeff_der", None)
-        cp = getattr(rocket, "cp_position", None)
-        if cla is None or cp is None:
-            raise ValueError(
-                "RocketPy rocket has no usable lift/CP functions"
-            )
-        self.cna_vec = np.array([
-            max(float(cla(m)), 0.0) for m in self.mach_vec
-        ])
-        cpa = np.array([
-            float(cp(m)) for m in self.mach_vec
-        ])
-        self.cp_from_nose_vec = np.clip(cpa, 0.0, total_len)
-        self.total_len = float(total_len)
-        self.cdm_from_tail = 0.0
-        self.alpha_grid_deg = np.array([0.0])
-        self.alpha_mach_grid = self.mach_vec.copy()
-        self.cna_grid = self.cna_vec[:, None]
-        self.cp_grid = self.cp_from_nose_vec[:, None]
-
-
 def find_aero_surface(rocket):
     for surface, _position in rocket.aerodynamic_surfaces:
         if hasattr(surface, "mach_vec") and hasattr(surface, "cna_vec"):
             return surface
-    return _NativeAeroSurface(rocket)
+    return None
 
 
 def initial_state(model, inclination_deg=90.0, heading_deg=0.0):
@@ -157,6 +117,9 @@ def simulate_ascent(
         model.cdm_from_tail_m,
         airbrake_params, float(extra_drag_area_m2),
         *model.fin_loads.kernel_args(),
+        model.generalized,
+        float(rail_length_m),
+        float(model.launch_elevation_m),
     )
     return AscentResult(
         times, states, model, rail_length_m=rail_length_m,

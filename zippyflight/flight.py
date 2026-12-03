@@ -4,9 +4,40 @@ from __future__ import annotations
 
 import numpy as np
 
+from .diagnostics import landing_fields
 from .model import AscentModel
-from .phases import PhaseSpec, run_phases
+from .phases import (
+    ParachuteSpec,
+    PhaseSpec,
+    build_recovery_phases,
+    run_phases,
+)
 from .run import find_aero_surface, initial_state
+
+
+def _parachute_specs(parachutes):
+    """Accept ``ParachuteSpec`` objects or plain mappings."""
+    specs = []
+    for item in parachutes or []:
+        if isinstance(item, ParachuteSpec):
+            specs.append(item)
+            continue
+        if isinstance(item, dict):
+            specs.append(ParachuteSpec(
+                name=str(item.get("name", "Parachute")),
+                cd_s=float(item.get("cd_s", 0.0) or 0.0),
+                trigger=item.get("trigger", "apogee"),
+                lag_s=max(float(item.get("lag", 0.0) or 0.0), 0.0),
+                inflation_s=max(
+                    float(item.get("inflation_time_s", 0.0) or 0.0),
+                    0.0,
+                ),
+                body_drag_cds_m2=max(
+                    float(item.get("body_drag_cds_m2", 0.0) or 0.0),
+                    0.0,
+                ),
+            ))
+    return specs
 
 
 class CompiledFlight:
@@ -32,6 +63,9 @@ class CompiledFlight:
         dt=0.005,
         verbose=False,
         aero_surface=None,
+        parachutes=None,
+        recovery_dt=0.05,
+        three_dof=True,
         **kwargs,
     ):
         self.rocket = rocket
@@ -85,11 +119,21 @@ class CompiledFlight:
             "flight",
             self.model,
             self.max_time,
-            stop_at_apogee=False,
+            stop_at_apogee=bool(parachutes),
             stop_at_ground=False,
         )
+        phases = [phase]
+        if parachutes:
+            phases.extend(build_recovery_phases(
+                _parachute_specs(parachutes),
+                self.model,
+                max_time_s=max(self.max_time, 1000.0),
+                freeze_time_s=self.model.burn_out_s,
+                recovery_dt_s=float(recovery_dt),
+                three_dof=bool(three_dof),
+            ))
         self.result = run_phases(
-            [phase],
+            phases,
             rail_inclination_deg=self.inclination,
             rail_heading_deg=self.heading,
             rail_length_m=self.rail_length,
@@ -100,6 +144,10 @@ class CompiledFlight:
         )
         self.t_initial = float(offset)
         self.events = self.result.events
+        self.phase_names = getattr(self.result, "phase_names", ())
+        self.landing = landing_fields(
+            self.result, self.model.launch_elevation_m
+        )
 
     def __getattr__(self, name):
         # Delegate telemetry helpers such as z(), speed(), mach_number(),
@@ -154,6 +202,54 @@ class CompiledFlight:
     @property
     def altitude(self):
         return self.result.altitude
+
+    @property
+    def apogee_agl(self):
+        return float(self.result.apogee)
+
+    @property
+    def landed(self):
+        return bool(self.landing.get("landed", False))
+
+    @property
+    def landing_time(self):
+        return self.landing.get("landing_time_s")
+
+    @property
+    def landing_agl(self):
+        return self.landing.get("landing_agl_m")
+
+    @property
+    def landing_x(self):
+        return self.landing.get("landing_x_m")
+
+    @property
+    def landing_y(self):
+        return self.landing.get("landing_y_m")
+
+    @property
+    def landing_z(self):
+        return self.landing.get("landing_z_m")
+
+    @property
+    def landing_downrange(self):
+        return self.landing.get("landing_downrange_m")
+
+    @property
+    def landing_bearing(self):
+        return self.landing.get("landing_bearing_deg")
+
+    @property
+    def landing_speed(self):
+        return self.landing.get("landing_speed_m_s")
+
+    @property
+    def deployments(self):
+        return tuple(
+            event for event in (self.events or ())
+            if isinstance(event, dict)
+            and event.get("name") == "deployment"
+        )
 
     @property
     def R1(self):

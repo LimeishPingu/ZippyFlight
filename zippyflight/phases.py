@@ -31,6 +31,9 @@ class PhaseSpec:
     stop_at_apogee: bool = False
     stop_at_ground: bool = False
     stop_at_altitude_m: float | None = None
+    descent_trigger: bool = False
+    dt_s: float | None = None
+    three_dof: bool = False
 
 
 @dataclass
@@ -77,10 +80,16 @@ def _truncate_apogee(times, states):
     return times[:idx + 1], states[:idx + 1], float(times[idx]), states[idx]
 
 
-def _truncate_altitude(times, states, target):
+def _truncate_altitude(times, states, target, descent=False):
     if len(times) < 2:
         return times, states, None, None
     z = states[:, 2]
+    # A descent phase whose target is already above the current state (for
+    # example a main chute armed above a low apogee) is satisfied immediately
+    # so the following parachute phase can open instead of falling through
+    # the ground.
+    if descent and z[0] <= target:
+        return times[:1], states[:1], float(times[0]), states[0]
     for idx in range(1, len(times)):
         if (z[idx - 1] - target) * (z[idx] - target) <= 0.0:
             dz = z[idx] - z[idx - 1]
@@ -134,6 +143,42 @@ def parachute_specs(config, stage=None):
     return specs
 
 
+def disperse_parachutes(
+    parachutes,
+    *,
+    cd_scale=1.0,
+    lag_offset_s=0.0,
+    inflation_scale=1.0,
+    altitude_offset_m=0.0,
+    min_altitude_m=10.0,
+):
+    """Apply recovery-dispersion factors to parachute specifications.
+
+    ``cd_scale`` and ``inflation_scale`` are multiplicative; ``lag_offset_s``
+    and ``altitude_offset_m`` are additive.  Numeric altitude triggers (for
+    example a 300 m main deployment) are shifted and kept above
+    ``min_altitude_m``.
+    """
+    specs = []
+    for spec in parachutes:
+        trigger = spec.trigger
+        if not isinstance(trigger, str):
+            trigger = max(
+                float(trigger) + float(altitude_offset_m),
+                float(min_altitude_m),
+            )
+        specs.append(replace(
+            spec,
+            cd_s=max(float(spec.cd_s) * float(cd_scale), 0.0),
+            lag_s=max(float(spec.lag_s) + float(lag_offset_s), 0.0),
+            inflation_s=max(
+                float(spec.inflation_s) * float(inflation_scale), 0.0
+            ),
+            trigger=trigger,
+        ))
+    return specs
+
+
 def _freeze_recovery_model(model, time_s):
     """Freeze mass/inertia and remove motor/jet terms for recovery."""
     t_ref = float(np.clip(time_s, model.time_s[0], model.time_s[-1]))
@@ -170,12 +215,21 @@ def build_recovery_phases(
     max_time_s=1000.0,
     inflation_steps=4,
     freeze_time_s=None,
+    recovery_dt_s=None,
+    deployment_dt_s=0.01,
+    deployment_hold_s=1.0,
+    three_dof=True,
 ):
     """Build event-driven recovery phases from parachute specifications.
 
     The caller should append these phases after an apogee-terminated ascent
     phase.  Numeric triggers are treated as altitude AGL crossings during
     descent.  Inflation is represented by a short sequence of drag-area ramps.
+    ``recovery_dt_s``, when given, overrides the integration step for the slow
+    descent phases.  A short ``deployment_hold_s`` window is integrated with
+    ``deployment_dt_s`` so a high-speed parachute opening does not destabilize
+    the coarse descent step.  ``three_dof`` runs the descent as a point-mass
+    model so it stays stable at large recovery steps.
     """
     if not parachutes:
         return []
@@ -184,6 +238,11 @@ def build_recovery_phases(
     if freeze_time_s > 0.0:
         model = _freeze_recovery_model(model, float(freeze_time_s))
     specs = list(parachutes)
+    fine_dt = (
+        None if recovery_dt_s is None else min(
+            float(recovery_dt_s), float(deployment_dt_s)
+        )
+    )
 
     def trigger_value(spec):
         if isinstance(spec.trigger, str):
@@ -210,6 +269,8 @@ def build_recovery_phases(
                 float(max_time_s),
                 extra_drag_area_m2=spec.body_drag_cds_m2,
                 stop_at_altitude_m=float(target),
+                stop_at_ground=True,
+                descent_trigger=True,
             ))
         if spec.lag_s > 0.0:
             phases.append(PhaseSpec(
@@ -234,8 +295,21 @@ def build_recovery_phases(
                         spec.body_drag_cds_m2 + fraction * spec.cd_s
                     ),
                     stop_at_ground=final_stop and k == ramp_count,
+                    dt_s=fine_dt,
                 ))
         else:
+            if float(deployment_hold_s) > 0.0:
+                phases.append(PhaseSpec(
+                    f"{spec.name} deployment",
+                    model,
+                    float(deployment_hold_s),
+                    extra_drag_area_m2=spec.body_drag_cds_m2 + spec.cd_s,
+                    stop_at_altitude_m=(
+                        None if final_stop else float(next_target)
+                    ),
+                    stop_at_ground=final_stop,
+                    dt_s=fine_dt,
+                ))
             phases.append(PhaseSpec(
                 f"{spec.name} recovery",
                 model,
@@ -258,10 +332,18 @@ def build_recovery_phases(
                 stop_at_ground=final_stop,
             ))
         last_stop_altitude = None if final_stop else next_target
+    phases = [replace(p, three_dof=bool(three_dof)) for p in phases]
+    if recovery_dt_s is not None:
+        phases = [
+            p if p.dt_s is not None else replace(
+                p, dt_s=float(recovery_dt_s)
+            )
+            for p in phases
+        ]
     return phases
 
 
-def _integrate_phase(y0, phase, dt):
+def _integrate_phase(y0, phase, dt, rail_length_m=0.0):
     m = phase.model
     airbrake_params = np.array([
         float(phase.airbrake_max_area_m2),
@@ -293,6 +375,10 @@ def _integrate_phase(y0, phase, dt):
         m.total_length_m, m.cdm_from_tail_m,
         airbrake_params, float(phase.extra_drag_area_m2),
         *m.fin_loads.kernel_args(),
+        m.generalized,
+        float(rail_length_m),
+        float(m.launch_elevation_m),
+        bool(getattr(phase, "three_dof", False)),
     )
 
 
@@ -323,9 +409,27 @@ def run_phases(
     all_y = []
     events = []
     offset = float(initial_time_offset)
+    first_phase = initial_state_y is None
 
     for phase in phases:
-        times, states = _integrate_phase(y0, phase, dt_s)
+        phase_rail_length = rail_length_m if first_phase else 0.0
+        phase_dt = (
+            float(phase.dt_s)
+            if getattr(phase, "dt_s", None) is not None else float(dt_s)
+        )
+        # Record the opening of each parachute at the phase boundary so the
+        # event stream makes the drogue/main deployment explicit.
+        if phase.name.endswith(" deployment"):
+            events.append({
+                "name": "deployment",
+                "phase": phase.name,
+                "time": float(offset),
+                "state": np.asarray(y0, dtype=float).copy(),
+            })
+        times, states = _integrate_phase(
+            y0, phase, phase_dt, rail_length_m=phase_rail_length
+        )
+        first_phase = False
         if len(times) == 0:
             break
         event_name = None
@@ -344,7 +448,8 @@ def run_phases(
                 phase.stop_at_altitude_m
             )
             times, states, event_time, event_state = _truncate_altitude(
-                times, states, target
+                times, states, target,
+                descent=bool(getattr(phase, "descent_trigger", False)),
             )
             if event_time is not None:
                 event_name = "altitude"
