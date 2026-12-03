@@ -109,6 +109,7 @@ class FlightData:
     events: tuple = ()
     source: str = ""
     metadata: dict = field(default_factory=dict)
+    reference_flight: object | None = field(default=None, repr=False)
     _result: AscentResult | None = field(default=None, repr=False)
 
     def __post_init__(self):
@@ -149,9 +150,11 @@ class FlightData:
 
     @property
     def apogee_agl(self):
-        if self.model is None:
-            return float("nan")
-        return float(self.apogee - self.model.launch_elevation_m)
+        elevation = (
+            self.model.launch_elevation_m
+            if self.model is not None else self.states[0, 2]
+        )
+        return float(self.apogee - elevation)
 
     @property
     def apogee_time(self):
@@ -176,6 +179,15 @@ class FlightData:
 
     @property
     def max_mach_number(self):
+        if (
+            self.model is None
+            and self.reference_flight is not None
+            and hasattr(self.reference_flight, "max_mach_number")
+        ):
+            try:
+                return float(self.reference_flight.max_mach_number)
+            except (TypeError, ValueError):
+                pass
         values = self.mach_number(self.times)
         if not np.any(np.isfinite(values)):
             return float("nan")
@@ -231,6 +243,16 @@ class FlightData:
 
     def mach_number(self, t=None):
         if self.model is None:
+            if (
+                self.reference_flight is not None
+                and hasattr(self.reference_flight, "mach_number")
+            ):
+                try:
+                    return self.reference_flight.mach_number(
+                        self.times if t is None else t
+                    )
+                except Exception:
+                    pass
             return np.full_like(self.times, np.nan) if t is None else float("nan")
         z = self._at(self.states[:, 2], t if t is not None else self.times)
         speed = self._at(
@@ -243,6 +265,16 @@ class FlightData:
 
     def dynamic_pressure(self, t=None):
         if self.model is None:
+            if (
+                self.reference_flight is not None
+                and hasattr(self.reference_flight, "dynamic_pressure")
+            ):
+                try:
+                    return self.reference_flight.dynamic_pressure(
+                        self.times if t is None else t
+                    )
+                except Exception:
+                    pass
             return np.full_like(self.times, np.nan) if t is None else float("nan")
         z = self._at(self.states[:, 2], t if t is not None else self.times)
         speed = self._at(
@@ -258,6 +290,16 @@ class FlightData:
             return self._result.angle_of_attack(
                 self.times if t is None else t
             )
+        if (
+            self.reference_flight is not None
+            and hasattr(self.reference_flight, "angle_of_attack")
+        ):
+            try:
+                return self.reference_flight.angle_of_attack(
+                    self.times if t is None else t
+                )
+            except Exception:
+                pass
         q0, q1, q2, q3 = (
             self.states[:, 6], self.states[:, 7],
             self.states[:, 8], self.states[:, 9],
@@ -284,11 +326,31 @@ class FlightData:
 
     @property
     def landing(self):
-        if self.model is None:
-            return landing_fields(None)
-        return landing_fields(
-            self._result, self.model.launch_elevation_m
-        )
+        if self.model is not None:
+            return landing_fields(
+                self._result, self.model.launch_elevation_m
+            )
+        # Model-less fallback (for RocketPy flights): treat the first state as
+        # ground level and report the final displacement.
+        z = self.states[:, 2]
+        x0, y0 = self.states[0, 0], self.states[0, 1]
+        x1, y1 = self.states[-1, 0], self.states[-1, 1]
+        agl = float(z[-1] - z[0])
+        return {
+            "landing_x_m": float(x1 - x0),
+            "landing_y_m": float(y1 - y0),
+            "landing_z_m": float(z[-1]),
+            "landing_agl_m": agl,
+            "landing_time_s": float(self.times[-1]),
+            "landing_downrange_m": float(np.hypot(x1 - x0, y1 - y0)),
+            "landing_bearing_deg": float(
+                np.degrees(np.arctan2(x1 - x0, y1 - y0)) % 360.0
+            ),
+            "landing_speed_m_s": float(
+                np.linalg.norm(self.states[-1, 3:6])
+            ),
+            "landed": bool(abs(agl) <= 1.0),
+        }
 
     @property
     def landed(self):
@@ -422,6 +484,20 @@ class FlightData:
                         np.nanmedian(model_damping[coast])
                     )
         summary.update(self.landing)
+        if self.model is None and self.reference_flight is not None:
+            try:
+                mach = self.mach_number()
+                qbar = self.dynamic_pressure()
+                if np.any(np.isfinite(mach)):
+                    series["mach"] = mach
+                    summary["max_mach"] = self.max_mach_number
+                if np.any(np.isfinite(qbar)):
+                    series["dynamic_pressure_pa"] = qbar
+                    summary["max_dynamic_pressure_pa"] = float(
+                        np.nanmax(qbar)
+                    )
+            except Exception:
+                pass
         return {
             "series": series,
             "summary": summary,
@@ -533,6 +609,7 @@ def from_rocketpy(flight, source="rocketpy"):
         model=None,
         events=tuple(getattr(flight, "events", ()) or ()),
         source=source,
+        reference_flight=flight,
     )
 
 
