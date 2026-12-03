@@ -1,5 +1,7 @@
 # ZippyFlight
 
+I am impatient and want my sims *zippy*. Ergo....
+
 ZippyFlight is the standalone compiled ascent 6DOF kernel designed for high-performance, high speed batch runs of ascent & descent, with a small RocketPy-compatible facade.
 
 It is intended as a fast ascent/staging engine, not as a complete replacement
