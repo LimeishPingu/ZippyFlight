@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+import atexit
 import csv
 import json
 import math
@@ -16,6 +17,7 @@ import multiprocessing
 import os
 import subprocess
 import sys
+import threading
 
 import numpy as np
 
@@ -529,8 +531,122 @@ def _worker_subprocess(slot, tasks, cache_root, numba_root, results):
             process.kill()
 
 
-def _run_isolated_workers(runs, workers):
-    """Run each worker in a clean Python process with a private cache dir."""
+class _WorkerPool:
+    """Persistent, per-slot ``mc_worker`` subprocesses.
+
+    Keeping the processes alive amortizes Python startup, Numba import, and
+    model-table loading across repeated Monte Carlo runs (the GUI and any
+    caller that runs several batches in one process).
+    """
+
+    def __init__(self, workers, numba_root):
+        self.workers = max(1, int(workers))
+        self.numba_root = str(numba_root)
+        self.processes = {}
+
+    def _start(self, slot):
+        env = dict(os.environ)
+        core_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env["PYTHONPATH"] = (
+            core_dir + os.pathsep + env.get("PYTHONPATH", "")
+        ).rstrip(os.pathsep)
+        env["RAMSTARS_NUMBA_CACHE"] = "1"
+        env["NUMBA_CACHE_DIR"] = os.path.join(
+            self.numba_root, f"worker-{slot}"
+        )
+        for key in (
+            "NUMBA_NUM_THREADS", "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        ):
+            env[key] = "1"
+        os.makedirs(env["NUMBA_CACHE_DIR"], exist_ok=True)
+        return subprocess.Popen(
+            _worker_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+
+    def _close(self, process):
+        if process is None:
+            return
+        try:
+            process.stdin.close()
+        except Exception:
+            pass
+        try:
+            process.wait(timeout=2)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    def process(self, slot):
+        process = self.processes.get(slot)
+        if process is not None and process.poll() is None:
+            return process
+        if process is not None:
+            self._close(process)
+        process = self._start(slot)
+        self.processes[slot] = process
+        return process
+
+    def request(self, slot, payload):
+        for _attempt in range(2):
+            process = self.process(slot)
+            try:
+                process.stdin.write(json.dumps(payload) + "\n")
+                process.stdin.flush()
+                line = process.stdout.readline()
+            except (BrokenPipeError, OSError, ValueError):
+                line = ""
+            if line:
+                return json.loads(line)
+            self._close(process)
+            self.processes.pop(slot, None)
+        raise RuntimeError(f"worker {slot} exited without a result")
+
+    def close(self):
+        for process in list(self.processes.values()):
+            self._close(process)
+        self.processes.clear()
+
+
+_WORKER_POOLS = {}
+_WORKER_POOL_LOCK = threading.Lock()
+
+
+def shutdown_workers():
+    """Close persistent Monte Carlo worker processes."""
+    with _WORKER_POOL_LOCK:
+        pools = list(_WORKER_POOLS.values())
+        _WORKER_POOLS.clear()
+    for pool in pools:
+        pool.close()
+
+
+atexit.register(shutdown_workers)
+
+
+def _get_worker_pool(workers, numba_root):
+    with _WORKER_POOL_LOCK:
+        pool = _WORKER_POOLS.get((int(workers), str(numba_root)))
+        if pool is None:
+            pool = _WorkerPool(workers, numba_root)
+            _WORKER_POOLS[(int(workers), str(numba_root))] = pool
+        return pool
+
+
+def _run_isolated_workers(runs, workers, reuse=True):
+    """Run each worker in a clean Python process with a private cache dir.
+
+    ``reuse=True`` keeps the worker processes alive in a module-level pool so
+    repeated Monte Carlo batches skip process/Numba/model start-up.
+    """
     cache_root = os.environ.get(
         "RAMSTARS_WORKER_MODEL_CACHE_ROOT",
         os.path.expanduser("~/.cache/RamSTARS/6dof_worker_models"),
@@ -549,19 +665,65 @@ def _run_isolated_workers(runs, workers):
     tasks = [[] for _ in range(workers)]
     for index, run in enumerate(runs):
         tasks[index % workers].append(run)
+
+    if not reuse:
+        results = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _worker_subprocess, slot, tasks[slot], cache_root,
+                    numba_root, results,
+                )
+                for slot in range(workers)
+                if tasks[slot]
+            ]
+            for future in futures:
+                future.result()
+        results.sort(key=lambda row: row["run_id"])
+        return results
+
+    pool = _get_worker_pool(workers, numba_root)
     results = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(
-                _worker_subprocess, slot, tasks[slot], cache_root,
-                numba_root, results,
+    errors = []
+
+    def _process_slot(slot):
+        model_cache_dir = os.path.join(cache_root, f"worker-{slot}")
+        if any(run.use_cache for run in tasks[slot]):
+            os.makedirs(model_cache_dir, exist_ok=True)
+        for run in tasks[slot]:
+            payload = asdict(run)
+            payload["cache_dir"] = (
+                model_cache_dir if run.use_cache else None
             )
+            try:
+                results.append(pool.request(slot, payload))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+                try:
+                    replacement = _one_run(run)
+                    replacement["error"] = (
+                        f"worker fallback: {exc}; "
+                        + str(replacement.get("error", ""))
+                    )
+                    results.append(replacement)
+                except Exception as exc2:  # noqa: BLE001
+                    results.append({
+                        "run_id": run.run_id,
+                        "ok": False,
+                        "error": f"worker + fallback failed: {exc2}",
+                    })
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(_process_slot, slot)
             for slot in range(workers)
             if tasks[slot]
         ]
         for future in futures:
             future.result()
-    results.sort(key=lambda row: row["run_id"])
+    results.sort(key=lambda row: row.get("run_id", 0))
+    if errors and not results:
+        raise RuntimeError(f"all Monte Carlo workers failed: {errors[0]}")
     return results
 
 
@@ -611,13 +773,15 @@ def _repair_outliers(results, runs):
     return results, repaired
 
 
-def run_monte_carlo(runs, workers=None, warmup=True, validate_outliers=True):
+def run_monte_carlo(runs, workers=None, warmup=True, validate_outliers=True,
+                    reuse_workers=True):
     """Run sampled cases in isolated Python worker processes.
 
     Parallel workers are separate ``python -m ramstars_6dof.mc_worker``
     processes.  Each worker gets its own Numba cache directory and its own
     stage-model cache directory, so no JIT or model cache is initialized
-    concurrently with another worker.
+    concurrently with another worker.  ``reuse_workers`` keeps those
+    processes alive for subsequent batches.
     """
     if not runs:
         return []
@@ -626,7 +790,9 @@ def run_monte_carlo(runs, workers=None, warmup=True, validate_outliers=True):
     if workers == 1:
         results = [_one_run(run) for run in runs]
     else:
-        results = _run_isolated_workers(runs, workers)
+        results = _run_isolated_workers(
+            runs, workers, reuse=bool(reuse_workers)
+        )
     if validate_outliers and workers > 1 and len(results) >= 20:
         results, _ = _repair_outliers(results, runs)
     return results

@@ -23,6 +23,7 @@ from .monte_carlo import (
     MonteCarloRun,
     run_monte_carlo,
     sample_runs,
+    shutdown_workers,
     summarize,
     write_csv,
 )
@@ -67,6 +68,7 @@ __all__ = [
     "run_monte_carlo",
     "run_phases",
     "sample_runs",
+    "shutdown_workers",
     "simulate_ascent",
     "simulate_single_stage",
     "simulate_staged_branches",
